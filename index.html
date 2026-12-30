@@ -769,7 +769,12 @@ textarea.in{border-radius:18px;font-family:var(--mono);font-size:13px}
   .tabs button>span:first-child{font-size:22px;line-height:1}
   .tabs button.on{background:color-mix(in srgb,var(--hot) 22%,var(--card))}
   .fab{right:16px;bottom:calc(84px + env(safe-area-inset-bottom,0px))}
-  .toast{top:calc(58px + env(safe-area-inset-top,0px))}
+  /* Sits beside the + button, above the bottom bar, so it never covers the page title or month */
+  .toast{top:auto;transform:none;left:16px;right:82px;bottom:calc(84px + env(safe-area-inset-bottom,0px));max-width:none;min-height:54px;box-sizing:border-box;justify-content:space-between;line-height:1.3;padding:7px 8px 7px 20px}
+  .toast span{min-width:0;overflow-wrap:anywhere}
+  .toast button{flex:none;min-height:38px;padding:0 14px}
+  /* With a sheet open its buttons are down there, so stay at the top */
+  body:has(.modal) .toast{bottom:auto;top:calc(16px + env(safe-area-inset-top,0px));right:16px}
   .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
   .stat:nth-child(n+3){border-top:0}
   .menu{border-radius:28px 28px 0 0}
@@ -794,6 +799,8 @@ textarea.in{border-radius:18px;font-family:var(--mono);font-size:13px}
 <script>
 (() => {
 'use strict';
+// Set when Pocket runs inside its own Android app, which handles sharing, saving files and the home screen widgets.
+const APP = window.PocketApp || null;
 /* ───────── constants ───────── */
 const KEY = 'paisa-ledger-v1'; // kept from the app's first name so saved data carries over
 const COLORS = ['gray','brown','orange','yellow','green','blue','purple','pink','red'];
@@ -1747,13 +1754,33 @@ async function readShot(blob) {
   open({type: 'sms', text: text.trim(), err: r.err + ' Fix the text below and tap Read.'});
 }
 async function takeShared() {
-  if (!new URLSearchParams(location.search).has('shared')) return;
-  try { history.replaceState(null, '', location.pathname + location.hash); } catch (e) {}
-  if (!('caches' in window)) return;
-  const c = await caches.open('pocket-share'), img = await c.match('shared-image'), txt = await c.match('shared-text');
-  await c.delete('shared-image'); await c.delete('shared-text');
+  let img, txt;
+  if (APP) {
+    const got = APP.takeShare(); if (!got) return;
+    if (got.startsWith('image:')) img = new Response(Uint8Array.from(atob(got.slice(6)), c => c.charCodeAt(0))); else txt = new Response(got.slice(5));
+  } else {
+    if (!new URLSearchParams(location.search).has('shared')) return;
+    try { history.replaceState(null, '', location.pathname + location.hash); } catch (e) {}
+    if (!('caches' in window)) return;
+    const c = await caches.open('pocket-share'); img = await c.match('shared-image'); txt = await c.match('shared-text');
+    await c.delete('shared-image'); await c.delete('shared-text');
+  }
   if (img) return readShot(await img.blob());
   if (txt) { const text = await txt.text(), r = parseSMS(text); if (!r.err) return openSmsDraft(r); open({type: 'sms', text, err: r.err}); }
+}
+// Home screen widgets (Android app only): send the current month's figures, and act on a button tapped there.
+let widgetSent = '';
+function pushWidget() {
+  const mk = curMonth(), s = summary(mk);
+  const o = JSON.stringify({month: mk, label: new Date().toLocaleDateString('en-GB', {month: 'long'}), left: fmt(s.cash), neg: s.cash < 0, spent: fmt(s.expenses), pct: s.income > 0 ? Math.round(Math.min(100, Math.max(0, (s.income - s.cash) / s.income * 100))) : 0,
+    sample: !!state.sample, presets: state.presets.filter(p => p.amount > 0).slice(0, 4).map(p => ({id: p.id, icon: p.icon, label: p.label, amount: fmt(p.amount)}))});
+  if (o !== widgetSent) { widgetSent = o; APP.widget(o); }
+}
+function takeAction() {
+  const a = APP.takeAction(); if (!a) return;
+  if (a === 'add') { if (modal?.type !== 'tx') A.newTx(); }
+  else if (a === 'drop') A.pasteSms();
+  else if (a.startsWith('quick:')) { if (!modal && ui.view !== 'overview') { ui.view = 'overview'; render(); } A.quick({dataset: {id: a.slice(6)}}); }
 }
 function openSmsDraft(r, from) { open({type: 'tx', sms: r.known ? 'known' : 'new', from: from || 'sms', draft: newDraft({type: r.type, amount: String(r.amount), date: r.date, desc: r.desc, mode: r.mode, subId: r.subId})}); }
 function mSms() {
@@ -1885,7 +1912,7 @@ function mDebt() {
   </div><div class="modal-f">${d.id && !modal.arm ? '<button class="btn danger sp" type="button" data-a="arm" data-v="debt">Delete</button>' : ''}<button class="btn txt" type="button" data-a="close">Cancel</button><button class="btn pri lg" type="submit">${d.id ? 'Save changes' : isCard ? 'Add card' : 'Add debt'}</button></div></form>`;
 }
 function mSettings() {
-  const th = state.settings.theme, arm = modal.arm, hosted = !!$('link[rel="manifest"]');
+  const th = state.settings.theme, arm = modal.arm, hosted = !APP && !!$('link[rel="manifest"]');
   return `${mHead('Settings & backup', '⚙️')}<div class="modal-b"><div>
     <div class="setting"><div><b>Currency</b><small>Changes the symbol and number format. Amounts are not converted.</small></div>${pick('set-cur', state.settings.currency, flat(Object.entries(CUR).map(([k, v]) => [k, k + ' · ' + v[0]])), {c: 'currency', title: 'Currency'})}</div>
     ${hosted ? '<div class="setting"><div><b>Classic design</b><small>The previous look of Pocket, with the same data.</small></div><a class="btn" href="classic/">Open classic</a></div>' : ''}
@@ -1901,7 +1928,7 @@ function mSettings() {
     <div class="setting"><div><b>Reload sample data</b><small>Replaces everything with three months of example entries.</small></div>${arm === 'sample' ? '<div class="rowline"><button class="btn danger" data-a="loadSample">Yes, replace</button><button class="btn txt" data-a="arm" data-v="">Cancel</button></div>' : '<button class="btn" data-a="arm" data-v="sample">Load sample</button>'}</div>
     <div class="setting"><div><b>Start with a clean slate</b><small>Erases all transactions, budgets, debts and custom categories.</small></div>${arm === 'wipe' ? '<div class="rowline"><button class="btn danger" data-a="wipe">Yes, erase everything</button><button class="btn txt" data-a="arm" data-v="">Cancel</button></div>' : '<button class="btn danger" data-a="arm" data-v="wipe">Erase all</button>'}</div>
   </div>
-  <div class="callout"><span class="e">${glyph('🔒', 18)}</span><div class="b"><div>${sync ? `Your data is saved in this browser and in your private GitHub repository ${esc(sync.repo)}. Nothing is sent anywhere else.` : `Your data stays in this browser on this device${storageOK ? '' : ' (storage is blocked right now, so it will not persist)'}. Nothing is uploaded. To move to another device, export here and restore there.`}</div></div></div>
+  <div class="callout"><span class="e">${glyph('🔒', 18)}</span><div class="b"><div>${sync ? `Your data is saved in this ${APP ? 'app' : 'browser'} and in your private GitHub repository ${esc(sync.repo)}. Nothing is sent anywhere else.` : `Your data stays in this ${APP ? 'app on this phone' : 'browser on this device'}${storageOK ? '' : ' (storage is blocked right now, so it will not persist)'}. Nothing is uploaded. To move to another device, export here and restore there.`}</div></div></div>
   </div><div class="modal-f"><button class="btn pri" data-a="close">Done</button></div>`;
 }
 function syncSettings(arm) {
@@ -1933,6 +1960,7 @@ function render() {
   const a = document.activeElement, fid = a && a.id && $('#view').contains(a) ? a.id : null;
   document.documentElement.dataset.view = ui.view;
   const tc = document.getElementById('tc'); if (tc) tc.content = getComputedStyle(document.documentElement).getPropertyValue('--screen').trim() || '#E4DCF5';
+  if (APP) { APP.bars(tc.content); pushWidget(); }
   $('#side').innerHTML = sideHTML(); $('#top').innerHTML = topHTML(); $('#tabs').innerHTML = tabsHTML();
   $('#view').innerHTML = VIEWS[ui.view]();
   const sl = $('#slides'); if (sl) { sl.scrollLeft = ui.slide * sl.clientWidth; sl.addEventListener('scroll', () => { const i = Math.round(sl.scrollLeft / Math.max(1, sl.clientWidth)); if (i !== ui.slide) { ui.slide = i; sl.parentElement.querySelectorAll('.dots i').forEach((d, k) => d.classList.toggle('on', k === i)); } }, {passive: true}); }
@@ -1988,7 +2016,7 @@ const A = {
   clearSample() { const old = JSON.stringify(state); Object.assign(state, {tx: [], debts: [], budgets: {}, extra: 0, sample: false}); commit(); toast('Sample data cleared', () => { state = JSON.parse(old); }); },
 
   async pasteSms() {
-    let text = ''; try { text = await navigator.clipboard.readText(); } catch (e) {}
+    let text = ''; try { text = APP ? APP.paste() : await navigator.clipboard.readText(); } catch (e) {}
     const r = text.trim() ? parseSMS(text) : null;
     if (r && !r.err) return openSmsDraft(r);
     open({type: 'sms', text, err: r ? r.err : ''});
@@ -2074,6 +2102,7 @@ const A = {
   async export() {
     const data = JSON.stringify({app: 'paisa-ledger', exportedAt: new Date().toISOString(), ...state}, null, 2), filename = `pocket-backup-${today()}.json`;
     const fallback = () => { if (modal?.type === 'settings') { modal.exportText = data; renderModal(true); } };
+    if (APP) return APP.save(filename, data);
     if (window.claude?.use) {
       toast('Preparing your backup…');
       let dl = null; try { dl = await window.claude.use('downloads'); } catch (e) {}
@@ -2205,6 +2234,12 @@ document.addEventListener('visibilitychange', () => {
 const h = (location.hash || '').slice(1); if (VIEWS[h]) ui.view = h;
 applyTheme(); render();
 if (sync) syncNow();
+if (APP) {
+  window.pocketShared = takeShared; window.pocketAction = takeAction;
+  window.pocketBack = () => { if (menu) { closeMenu(); return true; } if (modal) { close(); return true; } return false; };
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') pushWidget(); });
+  takeAction();
+}
 takeShared();
 })();
 </script>
